@@ -4,11 +4,12 @@
 The child boundary PLI files must already exist. Their support-point names
 must exactly match the station names stored in the DCSM history file.
 No PLI, EXT, coordinate transformation, or velocity rotation is performed.
+
+The child MDU uses Kmx=20, Layertype=2 and NumTopSig=20. Boundary profiles
+are supplied at 20 fixed percentage positions from bed to surface. D-Flow FM
+interpolates these t3d profiles to the active child layers.
 """
 
-from __future__ import annotations
-
-import re
 from pathlib import Path
 
 import numpy as np
@@ -19,51 +20,41 @@ import xarray as xr
 # =============================================================================
 # USER SETTINGS
 # =============================================================================
-HISTORY_FILE = Path(r"C:\dev\Python\DCSMmodelToNestedModel\hist_files\DCSM-FM_0_5nm_60min_his.nc")
+HISTORY_FILE = Path(r"C:\dev\Python\DCSMmodelToNestedModel\hist_files\DCSM_2013-7-1_new_his.nc")
 OUTPUT_DIRECTORY = Path(r"bc_files")
 
-T_bc = 60 #min
+# Output period is inclusive at both ends. Exact timestamps must exist in HIS.
+BC_START_TIME = pd.Timestamp("2013-01-01 00:00:00")
+BC_END_TIME = pd.Timestamp("2013-05-01 00:00:00")
 
-# Recommended child-model vertical grid:
-#   Kmx         = 10
-#   Layertype   = 1
-#   StretchType = 1
-#   StretchCoef = 4.0 5.9 8.7 12.7 18.7 18.7 12.7 8.7 5.9 4.0
-#
-# Layer THICKNESSES in percent, ordered BED -> SURFACE. They must be positive
-# and sum to 100. BC profile positions are calculated at the layer centres.
-SIGMA_LAYER_THICKNESS_PERCENT = np.array(
-    [4.0, 5.9, 8.7, 12.7, 18.7, 18.7, 12.7, 8.7, 5.9, 4.0],
-    dtype=float,
-)
+# An explicit epoch makes all generated BC files use the same UTC time axis.
+BC_REFERENCE_TIME = pd.Timestamp("2013-01-01 00:00:00")
 
-# Only history stations matching at least one expression are exported.
-# Names are preserved exactly; they are not renamed or renumbered.
-BOUNDARY_STATION_PATTERNS = [
-    r"^North(?:[-_ ]|\d)",
-    r"^Offshore(?:[-_ ]|\d)",
-    r"^South(?:[-_ ]|\d)",
-]
+# The time interval is read from the HIS file; it is not hard-coded or
+# resampled. The script requires a regular time axis over the selected period.
 
-# Optional exact list. When non-empty, it replaces the pattern selection.
-# This is the safest mode because every expected PLI point is stated exactly.
-# Example:
-# BOUNDARY_STATION_NAMES = [
-#     "North_0001", "North_0002", "Offshore_0001", "South_0001"
-# ]
-BOUNDARY_STATION_NAMES: list[str] = []
+# Fixed t3d forcing positions, percentage upward from bed. There are 20
+# positions for the Kmx=20 child configuration. These positions describe the
+# supplied boundary profile; D-Flow FM maps it to the active internal layers.
+VERTICAL_POSITIONS_PERCENT = np.arange(2.5, 100.0, 5.0, dtype=float)
 
-# If None, the first history timestamp is used as the BC reference time.
-# Example alternative: pd.Timestamp("2013-01-01 00:00:00")
-BC_REFERENCE_TIME: pd.Timestamp | None = None
+# Expected boundary support-point names. Change an end number only if the
+# corresponding PLI really contains a different number of support points.
+BOUNDARY_GROUPS = {
+    "north": (1, 9),
+    "offshore": (1, 12),
+    "south": (1, 10),
+}
 
 # Keep zero unless a verified parent-to-child vertical-datum difference exists.
 WATERLEVEL_OFFSET_M = 0.0
 
-OUTPUT_WATERLEVEL = f"nested_waterlevel_{T_bc}min.bc"
-OUTPUT_VELOCITY = f"nested_uxuyadvectionvelocity_{T_bc}min.bc"
-OUTPUT_SALINITY = f"nested_salinity_{T_bc}min.bc"
-OUTPUT_TEMPERATURE = f"nested_temperature_{T_bc}min.bc"
+# These are ASCII D-Flow FM BC files, so the .bc extension is used. They are
+# not NetCDF files and should not be given a .nc extension.
+OUTPUT_WATERLEVEL = "nested_waterlevel.bc"
+OUTPUT_VELOCITY = "nested_uxuyadvectionvelocity.bc"
+OUTPUT_SALINITY = "nested_salinity.bc"
+OUTPUT_TEMPERATURE = "nested_temperature.bc"
 
 
 # =============================================================================
@@ -86,20 +77,18 @@ CANDIDATES = {
 # HELPERS
 # =============================================================================
 
-def sigma_layer_centres(thickness_percent: np.ndarray) -> np.ndarray:
-    """Return layer-centre positions in percent upward from the bed."""
-    thickness = np.asarray(thickness_percent, dtype=float)
-    if thickness.ndim != 1 or thickness.size == 0:
-        raise ValueError("SIGMA_LAYER_THICKNESS_PERCENT must be a 1-D array.")
-    if np.any(thickness <= 0):
-        raise ValueError("All sigma-layer thicknesses must be positive.")
-    if not np.isclose(thickness.sum(), 100.0, atol=1e-8):
-        raise ValueError(
-            "SIGMA_LAYER_THICKNESS_PERCENT must sum to 100; "
-            f"found {thickness.sum():.12g}."
-        )
-    lower_interfaces = np.concatenate(([0.0], np.cumsum(thickness)[:-1]))
-    return lower_interfaces + 0.5 * thickness
+def validate_vertical_positions(positions):
+    """Validate fixed t3d positions expressed as percent above the bed."""
+    values = np.asarray(positions, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("VERTICAL_POSITIONS_PERCENT must be a non-empty 1-D array.")
+    if np.any(~np.isfinite(values)):
+        raise ValueError("VERTICAL_POSITIONS_PERCENT contains non-finite values.")
+    if np.any(values <= 0.0) or np.any(values >= 100.0):
+        raise ValueError("Vertical positions must lie strictly between 0 and 100.")
+    if np.any(np.diff(values) <= 0.0):
+        raise ValueError("Vertical positions must increase from bed to surface.")
+    return values
 
 
 def find_variable(ds: xr.Dataset, role: str) -> str:
@@ -112,7 +101,7 @@ def find_variable(ds: xr.Dataset, role: str) -> str:
     )
 
 
-def decode_station_names(values: np.ndarray) -> list[str]:
+def decode_station_names(values):
     """Decode NetCDF string arrays and two-dimensional character arrays."""
     array = np.asarray(values)
     if array.ndim == 2 and array.dtype.kind in {"S", "U"}:
@@ -143,34 +132,42 @@ def decode_station_names(values: np.ndarray) -> list[str]:
     return names
 
 
-def select_boundary_station_indices(station_names: list[str]) -> list[int]:
-    """Select stations while preserving history-file order and exact names."""
-    if BOUNDARY_STATION_NAMES:
-        if len(BOUNDARY_STATION_NAMES) != len(set(BOUNDARY_STATION_NAMES)):
-            raise ValueError("BOUNDARY_STATION_NAMES contains duplicates.")
-        missing = [name for name in BOUNDARY_STATION_NAMES if name not in station_names]
-        if missing:
-            raise ValueError(
-                "These explicitly requested boundary names are absent from "
-                f"the history file: {missing}"
-            )
-        return [station_names.index(name) for name in BOUNDARY_STATION_NAMES]
+def expected_boundary_station_names():
+    """Return exact expected names in north/offshore/south order."""
+    names = []
+    for prefix, limits in BOUNDARY_GROUPS.items():
+        first_number, last_number = limits
+        if first_number < 1 or last_number < first_number:
+            raise ValueError("Invalid range for boundary group {!r}".format(prefix))
+        names.extend(
+            "{}_{:04d}".format(prefix, number)
+            for number in range(first_number, last_number + 1)
+        )
+    if len(names) != len(set(names)):
+        raise ValueError("BOUNDARY_GROUPS generates duplicate station names.")
+    return names
 
-    indices = [
-        i
-        for i, name in enumerate(station_names)
-        if any(
-            re.search(pattern, name, flags=re.IGNORECASE)
-            for pattern in BOUNDARY_STATION_PATTERNS
-        )
-    ]
-    if not indices:
+
+def select_boundary_station_indices(station_names):
+    """Select exact expected names, case-insensitively, in boundary order."""
+    normalized_to_index = {}
+    for index, name in enumerate(station_names):
+        normalized = name.strip().lower()
+        if normalized in normalized_to_index:
+            raise ValueError(
+                "History station names are not unique case-insensitively: {}".format(
+                    name
+                )
+            )
+        normalized_to_index[normalized] = index
+
+    expected = expected_boundary_station_names()
+    missing = [name for name in expected if name.lower() not in normalized_to_index]
+    if missing:
         raise ValueError(
-            "No history stations match BOUNDARY_STATION_PATTERNS. "
-            "Inspect station_name and update the patterns or provide "
-            "BOUNDARY_STATION_NAMES explicitly."
+            "Expected boundary stations are missing from HIS: {}".format(missing)
         )
-    return indices
+    return [normalized_to_index[name.lower()] for name in expected]
 
 
 def identify_dimensions(
@@ -178,7 +175,7 @@ def identify_dimensions(
     station_name_var: str,
     waterlevel_var: str,
     z_var: str,
-) -> tuple[str, str, str]:
+):
     if "time" not in ds.variables:
         raise KeyError("The history file has no time variable.")
     time_dim = ds["time"].dims[0]
@@ -205,7 +202,7 @@ def identify_dimensions(
 
 def require_dims(
     da: xr.DataArray,
-    expected: tuple[str, ...],
+    expected,
     role: str,
 ) -> xr.DataArray:
     missing = [dimension for dimension in expected if dimension not in da.dims]
@@ -245,12 +242,47 @@ def interpolate_profile(
     return np.interp(target, z, values, left=values[0], right=values[-1])
 
 
-def time_unit_and_seconds(times: pd.DatetimeIndex) -> tuple[str, np.ndarray]:
-    reference = (
-        pd.Timestamp(times[0])
-        if BC_REFERENCE_TIME is None
-        else pd.Timestamp(BC_REFERENCE_TIME)
-    )
+def select_time_indices_and_interval(times):
+    """Select the inclusive BC period and infer its regular HIS interval."""
+    if len(times) < 2:
+        raise ValueError("The HIS file contains fewer than two timestamps.")
+    if not times.is_monotonic_increasing or times.has_duplicates:
+        raise ValueError("HIS time must be strictly increasing and unique.")
+    if BC_END_TIME <= BC_START_TIME:
+        raise ValueError("BC_END_TIME must be later than BC_START_TIME.")
+    if BC_START_TIME not in times:
+        raise ValueError(
+            "BC_START_TIME {} is absent from HIS.".format(BC_START_TIME)
+        )
+    if BC_END_TIME not in times:
+        raise ValueError(
+            "BC_END_TIME {} is absent from HIS.".format(BC_END_TIME)
+        )
+
+    mask = (times >= BC_START_TIME) & (times <= BC_END_TIME)
+    indices = np.flatnonzero(np.asarray(mask))
+    selected = times[indices]
+    if len(selected) < 2:
+        raise ValueError("Selected BC period contains fewer than two timestamps.")
+
+    differences_ns = np.diff(selected.asi8)
+    unique_differences = np.unique(differences_ns)
+    if unique_differences.size != 1:
+        intervals = [
+            str(pd.Timedelta(int(value), unit="ns"))
+            for value in unique_differences
+        ]
+        raise ValueError(
+            "Selected HIS time axis is irregular. Intervals: {}".format(intervals)
+        )
+    interval = pd.Timedelta(int(unique_differences[0]), unit="ns")
+    if interval <= pd.Timedelta(0):
+        raise ValueError("Inferred HIS interval must be positive.")
+    return indices, selected, interval
+
+
+def time_unit_and_seconds(times):
+    reference = pd.Timestamp(BC_REFERENCE_TIME)
     elapsed = ((times - reference) / pd.Timedelta(seconds=1)).to_numpy(float)
     if elapsed[0] < 0 or np.any(np.diff(elapsed) <= 0):
         raise ValueError("BC times must be non-negative and strictly increasing.")
@@ -258,7 +290,7 @@ def time_unit_and_seconds(times: pd.DatetimeIndex) -> tuple[str, np.ndarray]:
     if not np.allclose(elapsed, rounded, atol=1e-6):
         raise ValueError("Times are not integer seconds from BC_REFERENCE_TIME.")
     return (
-        f"seconds since {reference:%Y-%m-%d %H:%M:%S} +00:00",
+        "seconds since {:%Y-%m-%d %H:%M:%S} +00:00".format(reference),
         rounded.astype(np.int64),
     )
 
@@ -334,7 +366,9 @@ def main() -> None:
         raise FileNotFoundError(f"History file not found: {HISTORY_FILE}")
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
 
-    vertical_positions = sigma_layer_centres(SIGMA_LAYER_THICKNESS_PERCENT)
+    vertical_positions = validate_vertical_positions(
+        VERTICAL_POSITIONS_PERCENT
+    )
     vertical_fractions = vertical_positions / 100.0
     print("BC vertical positions (% upward from bed):")
     print(" ".join(f"{value:.3f}" for value in vertical_positions))
@@ -356,45 +390,58 @@ def main() -> None:
             variable_names["waterlevel"],
             variable_names["zcoordinate_c"],
         )
-        times = pd.DatetimeIndex(pd.to_datetime(ds["time"].values))
+        all_times = pd.DatetimeIndex(pd.to_datetime(ds["time"].values))
+        time_indices, times, inferred_interval = select_time_indices_and_interval(
+            all_times
+        )
         time_unit, time_seconds = time_unit_and_seconds(times)
+        print(
+            "Selected BC period: {} through {} (inclusive)".format(
+                times[0], times[-1]
+            )
+        )
+        print(
+            "HIS time resolution: {} ({} records)".format(
+                inferred_interval, len(times)
+            )
+        )
 
         waterlevel = require_dims(
             ds[variable_names["waterlevel"]],
             (time_dim, station_dim),
             "waterlevel",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         waterdepth = require_dims(
             ds[variable_names["waterdepth"]],
             (time_dim, station_dim),
             "waterdepth",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         expected_3d_dims = (time_dim, station_dim, layer_dim)
         z_coordinate = require_dims(
             ds[variable_names["zcoordinate_c"]],
             expected_3d_dims,
             "zcoordinate_c",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         x_velocity = require_dims(
             ds[variable_names["x_velocity"]],
             expected_3d_dims,
             "x_velocity",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         y_velocity = require_dims(
             ds[variable_names["y_velocity"]],
             expected_3d_dims,
             "y_velocity",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         salinity = require_dims(
             ds[variable_names["salinity"]],
             expected_3d_dims,
             "salinity",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
         temperature = require_dims(
             ds[variable_names["temperature"]],
             expected_3d_dims,
             "temperature",
-        ).load()
+        ).isel({time_dim: time_indices}).load()
 
         output_paths = {
             "waterlevel": OUTPUT_DIRECTORY / OUTPUT_WATERLEVEL,
