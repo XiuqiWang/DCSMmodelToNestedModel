@@ -36,15 +36,24 @@ SOURCE_DIR = Path(
 )
 
 FLOW_GRID_FILE = Path(
-    r"C:\dev\Python\DCSMmodelToNestedModel\Nested_grid\flowgrid.nc"
+    r"C:\dev\Python\DCSMmodelToNestedModel\Nested_grid\Full_net_bedlevel.nc"
 )
 
 OUTPUT_DIR = Path(
     r"C:\dev\Python\DCSMmodelToNestedModel\MeteoFile_child\meteo"
 )
 
-START_TIME = pd.Timestamp("2012-12-01 00:00:00")
+START_TIME = pd.Timestamp("2013-01-01 00:00:00")
 END_TIME = pd.Timestamp("2013-05-01 00:00:00")
+
+if END_TIME <= START_TIME:
+    raise ValueError("END_TIME must be later than START_TIME")
+
+# Used consistently by JOBS and the generated FlowFM_meteo.ext file.
+DATE_TAG = "{0}_{1}".format(
+    START_TIME.strftime("%Y%m%d"),
+    END_TIME.strftime("%Y%m%d"),
+)
 
 SOURCE_CRS = CRS.from_epsg(4326)
 TARGET_CRS = CRS.from_epsg(28992)
@@ -52,9 +61,9 @@ TARGET_CRS = CRS.from_epsg(28992)
 # The script estimates a suitable spacing, bounded by these values.
 MINIMUM_TARGET_SPACING_M = 5_000.0
 MAXIMUM_TARGET_SPACING_M = 20_000.0
+AUTOMATIC_GRID_SPACING = False
 MANUAL_TARGET_SPACING_M = 10_000.0
-AUTOMATIC_GRID_SPACING = True
-BUFFER_M = 20_000.0
+BUFFER_M = 40_000.0
 MAXIMUM_MESH_SAMPLE_POINTS = 100_000
 
 SOURCE_TIME_NAME = "time"
@@ -73,7 +82,7 @@ JOBS = [
         "source_token": "mslp_u10n_v10n_chnk_rhoairalt",
         "output_name": (
             "ERA5_child_mslp_u10n_v10n_chnk_rhoairalt_"
-            "20121201_20130501.nc"
+            + DATE_TAG + ".nc"
         ),
         "rotate_wind": True,
         "required_groups": {
@@ -86,7 +95,7 @@ JOBS = [
     {
         "label": "dew point, air temperature and cloudiness",
         "source_token": "d2m_t2m_tcc",
-        "output_name": "ERA5_child_d2m_t2m_tcc_20121201_20130501.nc",
+        "output_name": "ERA5_child_d2m_t2m_tcc_{0}.nc".format(DATE_TAG),
         "rotate_wind": False,
         "required_groups": {
             "dew point": ["dew_point_temperature", "dewpoint_temperature", "d2m"],
@@ -97,7 +106,7 @@ JOBS = [
     {
         "label": "shortwave and longwave radiation",
         "source_token": "ssr_strd",
-        "output_name": "ERA5_child_ssr_strd_20121201_20130501.nc",
+        "output_name": "ERA5_child_ssr_strd_{0}.nc".format(DATE_TAG),
         "rotate_wind": False,
         "required_groups": {
             "solar radiation": ["ssr"],
@@ -107,7 +116,7 @@ JOBS = [
     {
         "label": "evaporation and precipitation",
         "source_token": "mer_mtpr",
-        "output_name": "ERA5_child_mer_mtpr_20121201_20130501.nc",
+        "output_name": "ERA5_child_mer_mtpr_{0}.nc".format(DATE_TAG),
         "rotate_wind": False,
         "required_groups": {
             "evaporation": ["mer"],
@@ -441,47 +450,53 @@ def convert_one(job, source_path, x, y, lon, lat, basis):
 
 
 def write_ext_file():
+    output_names = {job["source_token"]: job["output_name"] for job in JOBS}
     ext = """QUANTITY     = airpressure_windx_windy_charnock
-FILENAME     = meteo/ERA5_child_mslp_u10n_v10n_chnk_rhoairalt_20121201_20130501.nc
+FILENAME     = meteo/{pressure_wind_file}
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = O
 
 QUANTITY     = dewpoint_airtemperature_cloudiness
-FILENAME     = meteo/ERA5_child_d2m_t2m_tcc_20121201_20130501.nc
+FILENAME     = meteo/{temperature_file}
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = O
 
 QUANTITY     = solarradiation
-FILENAME     = meteo/ERA5_child_ssr_strd_20121201_20130501.nc
+FILENAME     = meteo/{radiation_file}
 VARNAME      = ssr
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = O
 
 QUANTITY     = longwaveradiation
-FILENAME     = meteo/ERA5_child_ssr_strd_20121201_20130501.nc
+FILENAME     = meteo/{radiation_file}
 VARNAME      = strd
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = O
 
 QUANTITY     = rainfall_rate
-FILENAME     = meteo/ERA5_child_mer_mtpr_20121201_20130501.nc
+FILENAME     = meteo/{rainfall_file}
 VARNAME      = mtpr
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = O
 
 QUANTITY     = rainfall_rate
-FILENAME     = meteo/ERA5_child_mer_mtpr_20121201_20130501.nc
+FILENAME     = meteo/{rainfall_file}
 VARNAME      = mer
 FILETYPE     = 11
 METHOD       = 3
 OPERAND      = +
-"""
-    ext_path = OUTPUT_DIR.parent / "FlowFM_meteo.ext"
+""".format(
+        pressure_wind_file=output_names["mslp_u10n_v10n_chnk_rhoairalt"],
+        temperature_file=output_names["d2m_t2m_tcc"],
+        radiation_file=output_names["ssr_strd"],
+        rainfall_file=output_names["mer_mtpr"],
+    )
+    ext_path = OUTPUT_DIR.parent / "FlowFM_meteo_new.ext"
     with ext_path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(ext)
     print("Written EXT file: {0}".format(ext_path))
