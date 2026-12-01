@@ -42,7 +42,7 @@ from scipy.spatial import cKDTree
 MAP_DIRECTORY = Path(r"C:\dev\Python\DCSMmodelToNestedModel\map_files_DCSM")
 MAP_PATTERN = "*map.nc"
 CHILD_GRID = Path(
-    r"C:\dev\Python\DCSMmodelToNestedModel\Nested_grid\flowgrid.nc"
+    r"C:\dev\Python\DCSMmodelToNestedModel\Nested_grid\Full_net_bedlevel.nc"
 )
 OUTPUT_DIRECTORY = Path(
     r"C:\dev\Python\DCSMmodelToNestedModel\Nested_initial"
@@ -816,14 +816,14 @@ def main() -> None:
     velocity_y = idw(parent["velocity_y"], distance, index)
 
     stamp = pd.Timestamp(TARGET_TIME).strftime("%Y%m%d_%H%M%S")
-    wl_path = OUTPUT_DIRECTORY / ("initial_waterlevel_{}.xyz".format(stamp))
-    ux_path = OUTPUT_DIRECTORY / ("initial_velocity_x_{}.xyz".format(stamp))
-    uy_path = OUTPUT_DIRECTORY / ("initial_velocity_y_{}.xyz".format(stamp))
+    wl_path = OUTPUT_DIRECTORY / ("initial_waterlevel_{}_new.xyz".format(stamp))
+    ux_path = OUTPUT_DIRECTORY / ("initial_velocity_x_{}_new.xyz".format(stamp))
+    uy_path = OUTPUT_DIRECTORY / ("initial_velocity_y_{}_new.xyz".format(stamp))
     nudge_path = OUTPUT_DIRECTORY / (
-        "initial_salinity_temperature_{}.nc".format(stamp)
+        "initial_salinity_temperature_{}_new.nc".format(stamp)
     )
-    ext_path = OUTPUT_DIRECTORY / "initial_fields.ext"
-    diagnostics_path = OUTPUT_DIRECTORY / "interpolation_diagnostics.csv"
+    ext_path = OUTPUT_DIRECTORY / "initial_fields_new.ext"
+    diagnostics_path = OUTPUT_DIRECTORY / "interpolation_diagnostics_new.csv"
 
     write_xyz(wl_path, child["x_rd"], child["y_rd"], waterlevel)
     write_xyz(ux_path, child["x_rd"], child["y_rd"], velocity_x)
